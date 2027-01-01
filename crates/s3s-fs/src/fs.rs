@@ -267,6 +267,30 @@ impl FileSystem {
         Ok(Some(map))
     }
 
+    /// Loads the stored `ETag` of each key, in order, with one trip to the blocking pool.
+    pub(crate) async fn load_e_tags<'a>(&self, bucket: &str, keys: impl Iterator<Item = &'a str>) -> Result<Vec<Option<String>>> {
+        let paths = keys
+            .map(|key| self.get_internal_info_path(bucket, key))
+            .collect::<Result<Vec<_>>>()?;
+        tokio::task::spawn_blocking(move || {
+            let mut e_tags = Vec::with_capacity(paths.len());
+            for path in paths {
+                let content = match std::fs::read(&path) {
+                    Ok(content) => content,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        e_tags.push(None);
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let info: InternalInfo = serde_json::from_slice(&content)?;
+                e_tags.push(crate::checksum::load_e_tag(&info));
+            }
+            Ok(e_tags)
+        })
+        .await?
+    }
+
     pub(crate) async fn load_upload_part_info(&self, upload_id: Uuid, part_number: PartNumber) -> Result<Option<InternalInfo>> {
         let path = self.get_upload_part_info_path(upload_id, part_number)?;
         if path.exists().not() {
