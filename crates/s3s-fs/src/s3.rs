@@ -27,7 +27,6 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
 
 use futures::TryStreamExt;
 use numeric_cast::NumericCast;
@@ -538,7 +537,7 @@ impl S3 for FileSystem {
             None => {}
         }
 
-        let body = bytes_stream(ReaderStream::with_capacity(file, 4096), content_length_usize);
+        let body = file_stream(file, content_length_usize);
 
         let obj_attrs = self.load_object_attributes(&input.bucket, &input.key, None).await?;
 
@@ -1340,7 +1339,7 @@ impl S3 for FileSystem {
         let content_length_usize = try_!(usize::try_from(content_length));
 
         let _ = try_!(src_file.seek(io::SeekFrom::Start(start)).await);
-        let body = StreamingBlob::wrap(bytes_stream(ReaderStream::with_capacity(src_file, 4096), content_length_usize));
+        let body = StreamingBlob::wrap(file_stream(src_file, content_length_usize));
 
         let expected_checksum: s3s::dto::Checksum = default();
 
@@ -2006,6 +2005,28 @@ mod tests {
             .await
             .expect_err("a vanished bucket root must not be listed as empty");
         assert_eq!(err.code(), &S3ErrorCode::NoSuchBucket);
+    }
+
+    #[tokio::test]
+    async fn a_range_body_is_exact_and_arrives_in_large_chunks() {
+        let (root, fs) = new_fs("range-body");
+        let data: Vec<u8> = (0..3_000_000_u32).flat_map(u32::to_le_bytes).collect();
+        std::fs::write(root.0.join("bucket/key"), &data).unwrap();
+
+        for (first, last) in [(0, 0), (4095, 4096), (1_000_001, 3_000_000), (11_999_999, 11_999_999)] {
+            let input = GetObjectInput::builder()
+                .bucket("bucket".to_owned())
+                .key("key".to_owned())
+                .range(Some(Range::Int { first, last: Some(last) }))
+                .build()
+                .unwrap();
+            let body = fs.get_object(request(input)).await.unwrap().output.body.unwrap();
+            let chunks: Vec<Bytes> = body.map(Result::unwrap).collect().await;
+            let (from, to) = (usize::try_from(first).unwrap(), usize::try_from(last).unwrap());
+            assert!(chunks.concat() == data[from..=to], "range {first}-{last}");
+            // 2,000,000 bytes in pieces of 256 KiB, not the 489 pieces of 4 KiB.
+            assert!(chunks.len() <= 8, "range {first}-{last} came in {} chunks", chunks.len());
+        }
     }
 
     fn request<T>(input: T) -> S3Request<T> {
