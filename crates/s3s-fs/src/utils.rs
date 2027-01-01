@@ -57,8 +57,21 @@ where
 /// How much of a file one trip to the blocking pool reads.
 const FILE_CHUNK_BYTES: usize = 256 * 1024;
 
+/// Keeps the kernel from reading past the end of a range. A range read looks sequential, so
+/// readahead fetches data after it that no one asked for.
+#[cfg(target_os = "linux")]
+fn disable_readahead(file: &tokio::fs::File) {
+    if let Err(err) = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Random) {
+        tracing::debug!("could not disable readahead: {err}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disable_readahead(_: &tokio::fs::File) {}
+
 /// Streams the next `content_length` bytes of `file` and reads nothing past them.
 pub fn file_stream(file: tokio::fs::File, content_length: usize) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    disable_readahead(&file);
     let chunk = content_length.clamp(1, FILE_CHUNK_BYTES);
     let file = file.take(content_length.numeric_cast::<u64>());
     bytes_stream(ReaderStream::with_capacity(file, chunk), content_length)
