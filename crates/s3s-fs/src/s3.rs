@@ -14,7 +14,6 @@ use s3s::dto::*;
 use s3s::s3_error;
 use s3s::{S3Request, S3Response};
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::FileTimes;
 use std::io;
@@ -832,11 +831,10 @@ impl S3 for FileSystem {
 
         // Listed objects carry the ETag the PUT stored, as S3 does; a client that
         // reads ETags from a listing (conditional writes, consistency checks) needs it.
-        for object in &mut result_objects {
-            if let Some(key) = object.key.as_deref() {
-                let info = self.load_internal_info(&input.bucket, key).await?;
-                object.e_tag = info.as_ref().and_then(crate::checksum::load_e_tag).map(ETag::Strong);
-            }
+        let keys = result_objects.iter().filter_map(|object| object.key.as_deref());
+        let e_tags = self.load_e_tags(&input.bucket, keys).await?;
+        for (object, e_tag) in result_objects.iter_mut().zip(e_tags) {
+            object.e_tag = e_tag.map(ETag::Strong);
         }
 
         // Under encoding-type=url, S3 returns every key and common prefix
@@ -1731,56 +1729,119 @@ fn url_encode_listed(s: &str) -> String {
     out
 }
 
-impl FileSystem {
-    async fn list_objects_recursive(&self, bucket_root: &Path, prefix: &str, objects: &mut Vec<Object>) -> S3Result<()> {
-        let mut dir_queue: VecDeque<PathBuf> = default();
-        dir_queue.push_back(bucket_root.to_owned());
-        let prefix_is_empty = prefix.is_empty();
+/// A file found by [`walk_files`].
+struct ListedFile {
+    key: String,
+    /// Present only when the caller asked for it.
+    metadata: Option<std::fs::Metadata>,
+}
 
-        while let Some(dir) = dir_queue.pop_front() {
-            let Some(mut iter) = try_!(skip_vanished(fs::read_dir(&dir).await)) else {
-                // The caller checks that the bucket exists before the walk, but the bucket root can
-                // vanish before the walk reaches it. Only directories discovered during the walk
-                // are skipped.
-                if dir.as_path() == bucket_root {
-                    return Err(s3_error!(NoSuchBucket));
-                }
+/// Returns the deepest directory that can hold a key starting with `prefix`, or `None` when no
+/// key can.
+fn listing_start(bucket_root: &Path, prefix: &str) -> io::Result<Option<PathBuf>> {
+    let mut start = bucket_root.to_owned();
+    let Some((parents, _)) = prefix.rsplit_once('/') else {
+        return Ok(Some(start));
+    };
+    for name in parents.split('/') {
+        // A listed key has only normal components, so `a//b` or `../a` matches none.
+        let mut components = Path::new(name).components();
+        if !matches!((components.next(), components.next()), (Some(Component::Normal(c)), None) if c == name) {
+            return Ok(None);
+        }
+        start.push(name);
+        // The walk does not follow symbolic links, so the start must not go through one.
+        match std::fs::symlink_metadata(&start) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(err) => match err.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput | io::ErrorKind::InvalidFilename => return Ok(None),
+                _ => return Err(err),
+            },
+        }
+    }
+    Ok(Some(start))
+}
+
+/// Finds every file of a bucket whose key starts with `prefix`, reading only directories that can
+/// hold such a key. Returns `None` when the bucket no longer exists.
+fn walk_files(
+    bucket_root: &Path,
+    prefix: &str,
+    wants_metadata: impl Fn(&str) -> bool,
+) -> io::Result<Option<(Vec<ListedFile>, usize)>> {
+    let mut files = Vec::new();
+    let mut dirs_read: usize = 0;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    match listing_start(bucket_root, prefix)? {
+        Some(start) => dirs.push(start),
+        None if bucket_root.try_exists()? => {}
+        None => return Ok(None),
+    }
+
+    while let Some(dir) = dirs.pop() {
+        let Some(entries) = skip_vanished(std::fs::read_dir(&dir))? else {
+            // The caller checks that the bucket exists before the walk, but the bucket root can
+            // vanish before the walk reaches it.
+            if !bucket_root.try_exists()? {
+                return Ok(None);
+            }
+            continue;
+        };
+        dirs_read += 1;
+        for entry in entries {
+            let Some(entry) = skip_vanished(entry)? else { continue };
+            let Some(file_type) = skip_vanished(entry.file_type())? else {
                 continue;
             };
-            while let Some(entry) = try_!(iter.next_entry().await) {
-                let Some(file_type) = try_!(skip_vanished(entry.file_type().await)) else {
+            let path = entry.path();
+            let Some(key) = path.strip_prefix(bucket_root).ok().and_then(|key| normalize_path(key, "/")) else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if key.starts_with(prefix) || prefix.starts_with(&key) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if !key.starts_with(prefix) {
+                continue;
+            }
+            let metadata = if wants_metadata(&key) {
+                let Some(metadata) = skip_vanished(entry.metadata())? else {
                     continue;
                 };
-                if file_type.is_dir() {
-                    dir_queue.push_back(entry.path());
-                } else {
-                    let file_path = entry.path();
-                    let key = try_!(file_path.strip_prefix(bucket_root));
-                    let Some(key_str) = normalize_path(key, "/") else {
-                        continue;
-                    };
+                Some(metadata)
+            } else {
+                None
+            };
+            files.push(ListedFile { key, metadata });
+        }
+    }
+    Ok(Some((files, dirs_read)))
+}
 
-                    if !prefix_is_empty && !key_str.starts_with(prefix) {
-                        continue;
-                    }
+fn listed_object(key: String, metadata: &std::fs::Metadata) -> S3Result<Object> {
+    Ok(Object {
+        key: Some(key),
+        last_modified: Some(Timestamp::from(try_!(metadata.modified()))),
+        size: Some(try_!(i64::try_from(metadata.len()))),
+        ..Default::default()
+    })
+}
 
-                    let Some(metadata) = try_!(skip_vanished(entry.metadata().await)) else {
-                        continue;
-                    };
-                    let last_modified = Timestamp::from(try_!(metadata.modified()));
-                    let size = metadata.len();
-
-                    let object = Object {
-                        key: Some(key_str),
-                        last_modified: Some(last_modified),
-                        size: Some(try_!(i64::try_from(size))),
-                        ..Default::default()
-                    };
-                    objects.push(object);
-                }
+impl FileSystem {
+    async fn list_objects_recursive(&self, bucket_root: &Path, prefix: &str, objects: &mut Vec<Object>) -> S3Result<()> {
+        let (root, prefix) = (bucket_root.to_owned(), prefix.to_owned());
+        let walked = try_!(tokio::task::spawn_blocking(move || walk_files(&root, &prefix, |_| true)).await);
+        let Some((files, _)) = try_!(walked) else {
+            return Err(s3_error!(NoSuchBucket));
+        };
+        for file in files {
+            if let Some(metadata) = &file.metadata {
+                objects.push(listed_object(file.key, metadata)?);
             }
         }
-
         Ok(())
     }
 
@@ -1792,81 +1853,25 @@ impl FileSystem {
         objects: &mut Vec<Object>,
         common_prefixes: &mut std::collections::BTreeSet<String>,
     ) -> S3Result<()> {
-        // For delimiter-based listing, we need to recursively scan all files
-        // but group them according to the delimiter rules
-        let mut dir_queue: VecDeque<PathBuf> = default();
-        dir_queue.push_back(bucket_root.to_owned());
-        let prefix_is_empty = prefix.is_empty();
-
-        while let Some(dir) = dir_queue.pop_front() {
-            let Some(mut iter) = try_!(skip_vanished(fs::read_dir(&dir).await)) else {
-                // The caller checks that the bucket exists before the walk, but the bucket root can
-                // vanish before the walk reaches it. Only directories discovered during the walk
-                // are skipped.
-                if dir.as_path() == bucket_root {
-                    return Err(s3_error!(NoSuchBucket));
-                }
-                continue;
-            };
-
-            while let Some(entry) = try_!(iter.next_entry().await) {
-                let Some(file_type) = try_!(skip_vanished(entry.file_type().await)) else {
-                    continue;
-                };
-                let entry_path = entry.path();
-
-                // Calculate the key relative to the bucket root
-                let key = try_!(entry_path.strip_prefix(bucket_root));
-                let Some(key_str) = normalize_path(key, "/") else {
-                    continue;
-                };
-
-                // Skip if doesn't match prefix
-                if !prefix_is_empty && !key_str.starts_with(prefix) {
-                    // For directories, also skip if they don't have potential to contain matching files
-                    if file_type.is_dir() && !prefix.starts_with(&key_str) && !key_str.starts_with(prefix) {
-                        continue;
-                    }
-                    if file_type.is_file() {
-                        continue;
-                    }
-                }
-
-                if file_type.is_dir() {
-                    // Continue scanning this directory
-                    dir_queue.push_back(entry_path);
-                } else {
-                    // For files, determine if they should be listed directly or as common prefixes
-                    let remaining = &key_str[prefix.len()..];
-
-                    if remaining.contains(delimiter) {
-                        // File is in a subdirectory, add the subdirectory as common prefix
-                        if let Some(delimiter_pos) = remaining.find(delimiter) {
-                            let mut next_prefix = String::with_capacity(prefix.len() + delimiter_pos + 1);
-                            next_prefix.push_str(prefix);
-                            next_prefix.push_str(&remaining[..=delimiter_pos]);
-                            common_prefixes.insert(next_prefix);
-                        }
-                    } else {
-                        // File is at the current level, include it in objects
-                        let Some(metadata) = try_!(skip_vanished(entry.metadata().await)) else {
-                            continue;
-                        };
-                        let last_modified = Timestamp::from(try_!(metadata.modified()));
-                        let size = metadata.len();
-
-                        let object = Object {
-                            key: Some(key_str),
-                            last_modified: Some(last_modified),
-                            size: Some(try_!(i64::try_from(size))),
-                            ..Default::default()
-                        };
-                        objects.push(object);
-                    }
-                }
+        let (root, walk_prefix, walk_delimiter) = (bucket_root.to_owned(), prefix.to_owned(), delimiter.to_owned());
+        let walked = try_!(
+            tokio::task::spawn_blocking(move || {
+                // A key with the delimiter after the prefix becomes a common prefix, which
+                // carries no metadata.
+                walk_files(&root, &walk_prefix, |key| !key[walk_prefix.len()..].contains(&walk_delimiter))
+            })
+            .await
+        );
+        let Some((files, _)) = try_!(walked) else {
+            return Err(s3_error!(NoSuchBucket));
+        };
+        for file in files {
+            if let Some(metadata) = &file.metadata {
+                objects.push(listed_object(file.key, metadata)?);
+            } else if let Some(pos) = file.key[prefix.len()..].find(delimiter) {
+                common_prefixes.insert(file.key[..=prefix.len() + pos].to_owned());
             }
         }
-
         Ok(())
     }
 }
@@ -1875,6 +1880,7 @@ impl FileSystem {
 mod tests {
     use super::*;
 
+    use std::collections::VecDeque;
     use std::env;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1928,6 +1934,50 @@ mod tests {
         assert!(listed.is_ok(), "a delete running alongside the walk failed the listing");
     }
 
+    #[test]
+    fn a_prefix_walk_lists_what_filtering_a_full_walk_lists_and_reads_fewer_directories() {
+        let root = TestRoot(env::temp_dir().join(format!("s3s-fs-list-prefix-{}", Uuid::new_v4())));
+        for key in [
+            "a/b/c/1", "a/b/c/2", "a/b/cd/3", "a/bc/4", "a/b.txt", "ab/c/5", "z/6", "top", "a/b/c-7",
+        ] {
+            let path = root.0.join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let walk = |prefix: &str| {
+            let (files, dirs_read) = walk_files(&root.0, prefix, |_| true).unwrap().unwrap();
+            let mut keys: Vec<String> = files.into_iter().map(|file| file.key).collect();
+            keys.sort();
+            (keys, dirs_read)
+        };
+
+        let (all, all_dirs) = walk("");
+        assert_eq!((all.len(), all_dirs), (9, 9));
+        let long = "x".repeat(300) + "/";
+        for prefix in [
+            "a", "a/", "a/b", "a/b/", "a/b/c", "a/b/c/", "a/b/c/1", "a/b/c/1/", "a/b/cd/", "ab/", "top", "top/", "none/x/",
+            "a//b", "/", "./a/", "../", "a/../ab/", "a/./b/", &long,
+        ] {
+            let expected: Vec<String> = all.iter().filter(|key| key.starts_with(prefix)).cloned().collect();
+            assert_eq!(walk(prefix).0, expected, "prefix {prefix:?}");
+        }
+        assert_eq!(walk("a/b/c/").1, 1);
+        assert_eq!(walk("a/b/c").1, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prefix_does_not_lead_the_walk_through_a_symbolic_link() {
+        let root = TestRoot(env::temp_dir().join(format!("s3s-fs-list-link-{}", Uuid::new_v4())));
+        std::fs::create_dir_all(root.0.join("outside")).unwrap();
+        std::fs::create_dir_all(root.0.join("bucket")).unwrap();
+        std::fs::write(root.0.join("outside/secret"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside"), root.0.join("bucket/link")).unwrap();
+
+        let (files, _) = walk_files(&root.0.join("bucket"), "link/", |_| true).unwrap().unwrap();
+        assert!(files.is_empty());
+    }
+
     #[tokio::test]
     async fn listing_a_vanished_bucket_root_reports_no_such_bucket() {
         let root = env::temp_dir().join(format!("s3s-fs-list-vanished-{}", Uuid::new_v4()));
@@ -1941,6 +1991,12 @@ mod tests {
             .list_objects_recursive(&bucket_root, "", &mut objects)
             .await
             .expect_err("a vanished bucket root must not be listed as empty");
+        assert_eq!(err.code(), &S3ErrorCode::NoSuchBucket);
+
+        let err = fs
+            .list_objects_recursive(&bucket_root, "a/b/", &mut objects)
+            .await
+            .expect_err("a prefix must not hide that the bucket is gone");
         assert_eq!(err.code(), &S3ErrorCode::NoSuchBucket);
 
         let mut objects = Vec::new();
