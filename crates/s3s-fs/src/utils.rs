@@ -5,8 +5,11 @@ use crate::error::*;
 
 use s3s::StdError;
 
+use numeric_cast::NumericCast;
+use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
 
 use bytes::Bytes;
 use futures::pin_mut;
@@ -49,6 +52,16 @@ where
         }
         Ok(())
     })
+}
+
+/// How much of a file one trip to the blocking pool reads.
+const FILE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Streams the next `content_length` bytes of `file` and reads nothing past them.
+pub fn file_stream(file: tokio::fs::File, content_length: usize) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    let chunk = content_length.clamp(1, FILE_CHUNK_BYTES);
+    let file = file.take(content_length.numeric_cast::<u64>());
+    bytes_stream(ReaderStream::with_capacity(file, chunk), content_length)
 }
 
 pub fn hex(input: impl AsRef<[u8]>) -> String {
